@@ -1,18 +1,17 @@
-"""Universal Streaming Media URL Detector - Streamlit Cloud / Android 최적화 웹앱."""
+"""Universal Streaming Media URL Detector - 원격 인터랙티브 브라우저 버전 (Android / Streamlit Cloud)."""
 
 from __future__ import annotations
 
 import csv
 import io
-import queue
-import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 
 import streamlit as st
+from PIL import Image
+from streamlit_image_coordinates import streamlit_image_coordinates
 
-from detector.engine import MediaDetectionEngine, ensure_browser_installed
+from detector.engine import InteractiveBrowserSession, ensure_browser_installed
 from detector.models import DetectionSummary, MediaItem, StreamType
 
 st.set_page_config(
@@ -22,11 +21,10 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# 모바일 가독성 향상 CSS
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 1.2rem; padding-bottom: 2rem; max-width: 1100px; }
+    .block-container { padding-top: 1rem; padding-bottom: 2rem; max-width: 980px; }
     div[data-testid="stCodeBlock"] pre { font-size: 0.85rem; }
     </style>
     """,
@@ -34,14 +32,12 @@ st.markdown(
 )
 
 
-@st.cache_resource(show_spinner="클라우드 서버에 Chromium 브라우저 엔진을 준비하는 중입니다 (최초 1회)...")
-def bootstrap_browser() -> str | None:
-    """앱 최초 구동 시 Chromium 환경을 한 번만 초기화."""
+@st.cache_resource(show_spinner="클라우드 서버에 Chromium 브라우저 엔진을 준비 중입니다 (최초 1회)...")
+def bootstrap_browser() -> Optional[str]:
     return ensure_browser_installed()
 
 
 def build_csv_bytes(items: List[MediaItem]) -> bytes:
-    """엑셀/모바일 한글 깨짐 없는 UTF-8 BOM CSV 생성."""
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["미디어 URL", "형식", "해상도", "MIME Type", "스트림 유형", "상태"])
@@ -58,160 +54,212 @@ def build_csv_bytes(items: List[MediaItem]) -> bytes:
 
 
 def build_txt_bytes(items: List[MediaItem]) -> bytes:
-    """한 줄에 하나씩 URL이 담긴 TXT 생성."""
     lines = [(item.final_url or item.url) for item in items]
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def run_detection_with_progress(
-    target_url: str,
-    system_chromium: str | None,
-    use_mobile_ua: bool,
-    auto_click_play: bool,
-    wait_seconds: int,
-    use_ffprobe: bool,
-    include_variants: bool,
-    custom_cookie: str,
-    custom_referer: str,
-) -> DetectionSummary:
-    """
-    Streamlit의 asyncio 이벤트 루프 충돌을 방지하기 위해
-    별도 스레드에서 Playwright를 실행하고 진행 상태를 실시간 표시.
-    """
-    progress_queue: queue.Queue[str] = queue.Queue()
+def get_session() -> Optional[InteractiveBrowserSession]:
+    sess: Optional[InteractiveBrowserSession] = st.session_state.get("browser_session")
+    if sess is not None and not sess.is_alive:
+        st.session_state["browser_session"] = None
+        return None
+    return sess
 
-    def on_progress(msg: str) -> None:
-        progress_queue.put(msg)
 
-    engine = MediaDetectionEngine(
-        progress_cb=on_progress,
-        system_chromium_path=system_chromium,
-    )
-
-    with st.status("웹페이지 및 네트워크 스트림 종합 분석 중...", expanded=True) as status_box:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(
-                engine.analyze,
-                target_url=target_url,
-                use_mobile_ua=use_mobile_ua,
-                auto_click_play=auto_click_play,
-                wait_seconds=wait_seconds,
-                use_ffprobe=use_ffprobe,
-                include_variants=include_variants,
-                custom_cookie=custom_cookie,
-                custom_referer=custom_referer,
-            )
-
-            while not future.done():
-                while not progress_queue.empty():
-                    st.write(f"• {progress_queue.get_nowait()}")
-                time.sleep(0.2)
-
-            while not progress_queue.empty():
-                st.write(f"• {progress_queue.get_nowait()}")
-
-            summary: DetectionSummary = future.result()
-
-        if summary.error_message:
-            status_box.update(label="분석 중 오류 발생", state="error", expanded=True)
-        elif not summary.items:
-            status_box.update(label="분석 완료 (탐지된 미디어 주소 없음)", state="complete", expanded=False)
-        else:
-            status_box.update(
-                label=f"분석 완료 — 총 {len(summary.items)}개 미디어 주소 확인",
-                state="complete",
-                expanded=False,
-            )
-
-    return summary
+def close_existing_session() -> None:
+    sess = st.session_state.get("browser_session")
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    st.session_state["browser_session"] = None
+    st.session_state["last_click_id"] = None
 
 
 # ---------------- 메인 UI ----------------
 
 st.title("🎬 Universal Media URL Detector")
-st.caption("HTML · iframe · JS/JSON · 브라우저 네트워크(CDP) · M3U8/MPD 구조 종합 분석기")
+st.caption("1️⃣ 주소 입력 → 2️⃣ 화면 터치해 영상 재생 → 3️⃣ 재생 중인 미디어 URL 추출")
 
-system_chromium_path = bootstrap_browser()
+system_chromium = bootstrap_browser()
 
-with st.form("analyze_form", clear_on_submit=False):
+# 1단계: 사이트 주소 입력 및 원격 브라우저 열기
+with st.form("open_site_form", clear_on_submit=False):
     url_input = st.text_input(
-        "웹페이지 주소 (URL)",
+        "1단계: 동영상이 있는 웹페이지 주소 입력",
         placeholder="https://example.com/video-page",
-        help="분석할 동영상이 삽입된 웹페이지 전체 주소를 붙여넣으세요.",
     )
-
-    with st.expander("⚙️ 상세 분석 옵션 (재생 클릭 · 모바일 모드 · 세션 헤더)", expanded=False):
-        col1, col2 = st.columns(2)
-        with col1:
-            use_mobile_ua = st.checkbox(
-                "모바일(Android) 브라우저로 접속",
-                value=False,
-                help="모바일 전용 웹플레이어인 경우 체크하세요.",
-            )
-            auto_click_play = st.checkbox(
-                "재생 버튼 자동 클릭 및 video.play() 시도",
-                value=True,
-                help="재생 버튼을 눌러야 로딩되는 지연 스트림 탐지용입니다.",
-            )
-            use_ffprobe = st.checkbox(
-                "FFprobe 해상도 정밀 확인",
-                value=True,
-                help="서버 헤더에 해상도가 없을 때 FFprobe로 보완합니다.",
-            )
-        with col2:
-            include_variants = st.checkbox(
-                "M3U8 해상도별 하위 플레이리스트 포함",
-                value=True,
-            )
-            wait_seconds = st.slider(
-                "지연 로딩 대기 시간 (초)",
-                min_value=3,
-                max_value=20,
-                value=7,
-                help="네트워크 스트림이 늦게 뜨는 페이지면 시간을 늘리세요.",
-            )
-
-        st.markdown("---")
-        st.caption("🔐 접근 권한이 있는 페이지용 선택 입력 (민감정보는 로그에 기록되지 않습니다. DRM 우회 미지원)")
-        custom_cookie = st.text_input(
-            "세션 Cookie 헤더 (선택)",
-            type="password",
-            placeholder="예: session_id=abc123; auth=xyz",
+    opt_c1, opt_c2, opt_c3 = st.columns(3)
+    with opt_c1:
+        view_mode = st.radio(
+            "화면 모드",
+            options=["모바일 화면 (추천)", "PC 화면"],
+            horizontal=True,
         )
-        custom_referer = st.text_input(
-            "Referer 주소 (선택)",
-            placeholder="비워두면 입력한 웹페이지 주소를 자동 사용",
-        )
+    with opt_c2:
+        use_ffprobe = st.checkbox("FFprobe 해상도 확인", value=True)
+    with opt_c3:
+        include_variants = st.checkbox("M3U8 화질별 주소 포함", value=True)
 
-    submitted = st.form_submit_button("🔍 분석 시작", type="primary", use_container_width=True)
+    open_btn = st.form_submit_button("🌐 사이트 열기 (원격 브라우저 접속)", type="primary", use_container_width=True)
 
-if submitted:
+if open_btn:
     raw_url = url_input.strip()
     if not raw_url:
-        st.warning("분석할 웹페이지 주소를 입력해 주세요.")
+        st.warning("이동할 웹페이지 주소를 입력해 주세요.")
     else:
         if not raw_url.startswith(("http://", "https://")):
             raw_url = "https://" + raw_url
-        st.session_state["last_summary"] = run_detection_with_progress(
-            target_url=raw_url,
-            system_chromium=system_chromium_path,
-            use_mobile_ua=use_mobile_ua,
-            auto_click_play=auto_click_play,
-            wait_seconds=wait_seconds,
-            use_ffprobe=use_ffprobe,
-            include_variants=include_variants,
-            custom_cookie=custom_cookie,
-            custom_referer=custom_referer,
+        use_mobile = view_mode.startswith("모바일")
+
+        # 화면 모드가 바뀌었거나 세션이 없으면 새로 생성
+        existing = get_session()
+        if existing is None or existing.use_mobile != use_mobile:
+            close_existing_session()
+            with st.spinner("원격 브라우저를 시작하는 중입니다..."):
+                try:
+                    existing = InteractiveBrowserSession(
+                        system_chromium_path=system_chromium,
+                        use_mobile=use_mobile,
+                    )
+                    st.session_state["browser_session"] = existing
+                except Exception as exc:
+                    st.error(f"브라우저 실행 실패: {exc}")
+                    existing = None
+
+        if existing is not None:
+            with st.spinner("웹페이지로 이동 중입니다..."):
+                try:
+                    existing.open_url(raw_url)
+                    st.session_state["last_summary"] = None
+                    st.session_state["last_click_id"] = None
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"페이지 이동 오류: {exc}")
+
+# 2단계: 살아있는 원격 브라우저 화면 조작 및 영상 재생
+session = get_session()
+
+if session is not None:
+    stats = session.get_live_stats()
+    st.divider()
+    st.subheader("2단계: 아래 화면에서 영상을 직접 터치해 재생하세요")
+
+    # 실시간 탐지 상태 바
+    s1, s2, s3 = st.columns(3)
+    s1.metric("실시간 포착된 주요 주소", f"{stats['main_stream_count']}개")
+    s2.metric("영상 재생 상태", "재생 감지됨 ✅" if stats["playback_detected"] else "재생 대기 중 ⏸️")
+    s3.metric("열린 탭 수", f"{stats['tab_count']}개")
+
+    if stats["drm_detected"]:
+        st.error("⚠️ DRM 라이선스 통신이 감지되었습니다. (DRM 보호 영상은 URL만으로 재생 불가)")
+
+    # 핵심 액션 버튼: 재생 후 URL 추출
+    extract_clicked = st.button(
+        f"🎯 재생 중인 영상 URL 추출 및 검증 ({stats['main_stream_count']}개 포착됨)",
+        type="primary",
+        use_container_width=True,
+    )
+    if extract_clicked:
+        with st.spinner("포착된 스트림 주소의 응답·MIME·M3U8/MPD·해상도를 검증 중입니다..."):
+            try:
+                summary = session.extract_and_verify(
+                    use_ffprobe=use_ffprobe,
+                    include_variants=include_variants,
+                )
+                st.session_state["last_summary"] = summary
+            except Exception as exc:
+                st.error(f"검증 중 오류 발생: {exc}")
+
+    # 원격 브라우저 조작 툴바
+    b1, b2, b3, b4, b5 = st.columns(5)
+    with b1:
+        if st.button("🔄 화면 갱신", use_container_width=True):
+            with st.spinner("화면 및 네트워크 갱신 중..."):
+                session.refresh_view(wait_ms=1500)
+            st.rerun()
+    with b2:
+        if st.button("▶️ 강제 재생", use_container_width=True):
+            with st.spinner("재생 버튼 클릭 및 video.play() 시도 중..."):
+                session.trigger_force_play()
+            st.rerun()
+    with b3:
+        if st.button("⬇️ 스크롤", use_container_width=True):
+            session.scroll(450)
+            st.rerun()
+    with b4:
+        if st.button("⬆️ 위로", use_container_width=True):
+            session.scroll(-450)
+            st.rerun()
+    with b5:
+        if st.button("🛑 종료", use_container_width=True):
+            close_existing_session()
+            st.rerun()
+
+    # 새 탭(팝업/플레이어) 제어 및 뒤로가기
+    if stats["tab_count"] > 1:
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            if st.button("🔀 새 탭으로 전환", use_container_width=True):
+                session.switch_latest_tab()
+                st.rerun()
+        with t2:
+            if st.button("❌ 팝업 탭 닫기", use_container_width=True):
+                session.close_extra_tabs()
+                st.rerun()
+        with t3:
+            if st.button("⬅️ 뒤로가기", use_container_width=True):
+                session.go_back()
+                st.rerun()
+
+    # 클릭 가능한 실시간 브라우저 화면
+    screen_bytes = stats["screenshot"]
+    if screen_bytes:
+        st.caption(
+            "👆 **화면의 재생 버튼(▶)이나 팝업 닫기(X)를 직접 터치하세요.** "
+            "터치 후 2초 뒤 화면이 자동 갱신되며 스트림 주소가 실시간 수집됩니다."
+        )
+        img = Image.open(io.BytesIO(screen_bytes))
+        coords = streamlit_image_coordinates(
+            img,
+            use_column_width="always",
+            key="remote_browser_screen",
         )
 
-# ---------------- 결과 출력 ----------------
+        if coords is not None:
+            click_id = (coords.get("x"), coords.get("y"), coords.get("unix_time"))
+            if click_id != st.session_state.get("last_click_id"):
+                st.session_state["last_click_id"] = click_id
+                disp_w = coords.get("width") or img.width
+                disp_h = coords.get("height") or img.height
+                real_x = max(0, min(img.width - 1, int(coords["x"] * (img.width / disp_w))))
+                real_y = max(0, min(img.height - 1, int(coords["y"] * (img.height / disp_h))))
+                with st.spinner(f"화면 ({real_x}, {real_y}) 클릭 후 영상 스트림 감지 중..."):
+                    try:
+                        session.click_at(real_x, real_y)
+                    except Exception as exc:
+                        st.error(f"클릭 처리 오류: {exc}")
+                st.rerun()
 
-summary: DetectionSummary | None = st.session_state.get("last_summary")
+    # 로그인 등 텍스트 입력이 필요할 때 사용하는 접이식 키보드 입력창
+    with st.expander("⌨️ 로그인 / 검색어 입력이 필요할 때 (입력칸을 먼저 터치한 뒤 전송)"):
+        with st.form("keyboard_input_form", clear_on_submit=True):
+            kb_text = st.text_input("입력할 텍스트 (비밀번호 입력 시 화면에 보이지 않음)", type="password")
+            kb_enter = st.checkbox("입력 후 Enter 키 누르기", value=False)
+            if st.form_submit_button("⌨️ 브라우저에 텍스트 전송", use_container_width=True):
+                if kb_text:
+                    with st.spinner("텍스트 입력 중..."):
+                        session.type_text(kb_text, press_enter=kb_enter)
+                    st.rerun()
 
-if summary:
+# 3단계: 최종 추출 및 검증 결과 출력
+summary: Optional[DetectionSummary] = st.session_state.get("last_summary")
+
+if summary is not None:
     st.divider()
+    st.subheader("3단계: 최종 추출된 미디어 URL")
 
-    # 1) 진단 및 예외 상황 안내
     if summary.error_message:
         st.error(summary.error_message)
 
@@ -225,8 +273,7 @@ if summary:
         else:
             st.success(notice)
 
-    # 2) 필터 및 내보내기 도구
-    f_col1, f_col2 = st.columns([1, 1])
+    f_col1, f_col2 = st.columns(2)
     with f_col1:
         selected_fmt = st.selectbox(
             "미디어 형식 필터",
@@ -234,11 +281,7 @@ if summary:
             index=0,
         )
     with f_col2:
-        hide_segments = st.checkbox(
-            "세그먼트 조각(TS/M4S) 숨기기",
-            value=True,
-            help="실제 재생 주소(M3U8/MPD/MP4)만 깔끔하게 보려면 켜두세요.",
-        )
+        hide_segments = st.checkbox("세그먼트 조각(TS/M4S) 숨기기", value=True)
 
     filtered_items: List[MediaItem] = []
     for item in summary.items:
@@ -248,21 +291,14 @@ if summary:
             continue
         filtered_items.append(item)
 
-    # 통계 요약 배지
-    m1, m2, m3 = st.columns(3)
-    m1.metric("표시된 주소", f"{len(filtered_items)}개")
-    m2.metric("재생 전 탐지", f"{summary.pre_play_count}개")
-    m3.metric("재생 후 추가", f"{summary.post_play_count}개")
-
-    # 3) 탭 구성 (모바일 복사 최우선 배치)
-    tab_copy, tab_table, tab_screen, tab_logs = st.tabs(
-        ["📋 URL 복사 (한 줄씩)", "📊 상세 결과 표", "🖼️ 브라우저 화면", "🛠️ 디버깅 로그"]
+    tab_copy, tab_table, tab_logs = st.tabs(
+        ["📋 URL 복사 (한 줄씩)", "📊 상세 결과 표", "🛠️ 디버깅 로그"]
     )
 
     with tab_copy:
         if filtered_items:
             plain_lines = "\n".join((i.final_url or i.url) for i in filtered_items)
-            st.caption("우측 상단 복사 아이콘을 탭하면 전체 URL이 한 번에 복사됩니다.")
+            st.caption("우측 상단 복사 아이콘을 탭하면 추출된 URL을 바로 복사할 수 있습니다.")
             st.code(plain_lines, language="text")
 
             ts_name = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -284,11 +320,11 @@ if summary:
                     use_container_width=True,
                 )
         else:
-            st.info("표시할 미디어 URL이 없습니다. 형식 필터를 변경하거나 [브라우저 화면] 탭을 확인해 주세요.")
+            st.info("표시할 미디어 URL이 없습니다. 위 화면에서 영상을 재생한 뒤 다시 [URL 추출 및 검증]을 눌러 주세요.")
 
     with tab_table:
         if filtered_items:
-            table_rows = [
+            rows = [
                 {
                     "미디어 URL": item.final_url or item.url,
                     "형식": item.format,
@@ -299,19 +335,12 @@ if summary:
                 }
                 for item in filtered_items
             ]
-            st.dataframe(table_rows, use_container_width=True, hide_index=True)
+            st.dataframe(rows, use_container_width=True, hide_index=True)
         else:
             st.info("탐지 실패: 확인된 미디어 주소가 없습니다.")
 
-    with tab_screen:
-        if summary.screenshot_bytes:
-            st.caption("클라우드 브라우저가 실제로 접속해 본 화면입니다. (로그인창·봇 차단·재생 상태 확인용)")
-            st.image(summary.screenshot_bytes, use_container_width=True)
-        else:
-            st.info("캡처된 브라우저 화면이 없습니다.")
-
     with tab_logs:
-        st.caption("인증 토큰·쿠키·서명 값은 자동으로 ***REDACTED*** 처리됩니다.")
+        st.caption("민감한 인증 토큰과 쿠키는 자동으로 ***REDACTED*** 처리됩니다.")
         if summary.logs:
             st.code("\n".join(summary.logs), language="text")
         else:
